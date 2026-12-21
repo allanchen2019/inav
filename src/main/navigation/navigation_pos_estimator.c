@@ -57,6 +57,13 @@
 navigationPosEstimator_t posEstimator;
 static float initialBaroAltitudeOffset = 0.0f;
 
+static pt1Filter_t estVelFilterState_X;
+static pt1Filter_t estVelFilterState_Y;
+static pt1Filter_t estVelFilterState_Z;
+
+// carries the vel*dt remainder a float32 position far from the origin cannot hold (ULP 4 cm at 470 km)
+static float estPosPredictionComp[2];
+
 PG_REGISTER_WITH_RESET_TEMPLATE(positionEstimationConfig_t, positionEstimationConfig, PG_POSITION_ESTIMATION_CONFIG, 8);
 
 PG_RESET_TEMPLATE(positionEstimationConfig_t, positionEstimationConfig,
@@ -331,17 +338,17 @@ void updatePositionEstimator_BaroTopic(timeUs_t currentTimeUs)
 }
 #endif
 
-#if defined(USE_PITOT)
-/**
+// #if defined(USE_PITOT)
+/* NOT USED ANYWHERE !!
  * Read Pitot and update airspeed topic
- *  Function is called at main loop rate, updates happen at reduced rate
+ * Function is called at main loop rate, updates happen at reduced rate
  */
-void updatePositionEstimator_PitotTopic(timeUs_t currentTimeUs)
-{
-    posEstimator.pitot.airspeed = getAirspeedEstimate();
-    posEstimator.pitot.lastUpdateTime = currentTimeUs;
-}
-#endif
+// void updatePositionEstimator_PitotTopic(timeUs_t currentTimeUs)
+// {
+    // posEstimator.pitot.airspeed = getAirspeedEstimate();
+    // posEstimator.pitot.lastUpdateTime = currentTimeUs;
+// }
+// #endif
 
 /**
  * Update IMU topic
@@ -367,7 +374,7 @@ static bool gravityCalibrationComplete(void)
 
 #define ACC_VIB_FACTOR_S 1.0f
 #define ACC_VIB_FACTOR_E 3.0f
-static void updateIMUEstimationWeight(const float dt)
+static RP2350_FAST_CODE void updateIMUEstimationWeight(const float dt)
 {
     static float acc_clip_factor = 1.0f;
     // If accelerometer measurement is clipped - drop the acc weight to 0.5
@@ -386,7 +393,7 @@ static void updateIMUEstimationWeight(const float dt)
     DEBUG_SET(DEBUG_VIBE, 4, posEstimator.imu.accWeightFactor * 1000);
 }
 
-static void updateIMUTopic(timeUs_t currentTimeUs)
+static RP2350_FAST_CODE void updateIMUTopic(timeUs_t currentTimeUs)
 {
     const float dt = US2S(currentTimeUs - posEstimator.imu.lastUpdateTime);
     posEstimator.imu.lastUpdateTime = currentTimeUs;
@@ -545,15 +552,21 @@ static void estimationPredict(estimationContext_t * ctx)
     /* Prediction step: XY-axis */
     if ((ctx->newFlags & EST_XY_VALID)) {
         // Predict based on known velocity
-        posEstimator.est.pos.x += posEstimator.est.vel.x * ctx->dt;
-        posEstimator.est.pos.y += posEstimator.est.vel.y * ctx->dt;
+        float delta[2] = { posEstimator.est.vel.x * ctx->dt, posEstimator.est.vel.y * ctx->dt };
 
         // If heading is valid, accelNEU is valid as well. Account for acceleration
         if (navIsHeadingUsable() && navIsAccelerationUsable()) {
-            posEstimator.est.pos.x += posEstimator.imu.accelNEU.x * sq(ctx->dt) / 2.0f;
-            posEstimator.est.pos.y += posEstimator.imu.accelNEU.y * sq(ctx->dt) / 2.0f;
+            delta[X] += posEstimator.imu.accelNEU.x * sq(ctx->dt) / 2.0f;
+            delta[Y] += posEstimator.imu.accelNEU.y * sq(ctx->dt) / 2.0f;
             posEstimator.est.vel.x += posEstimator.imu.accelNEU.x * ctx->dt;
             posEstimator.est.vel.y += posEstimator.imu.accelNEU.y * ctx->dt;
+        }
+
+        for (int axis = X; axis <= Y; axis++) {
+            const float increment = delta[axis] - estPosPredictionComp[axis];
+            const float newPos = posEstimator.est.pos.v[axis] + increment;
+            estPosPredictionComp[axis] = (newPos - posEstimator.est.pos.v[axis]) - increment;
+            posEstimator.est.pos.v[axis] = newPos;
         }
     }
 }
@@ -693,6 +706,8 @@ static bool estimationCalculateCorrection_XY_GPS(estimationContext_t * ctx)
         if (!(ctx->newFlags & EST_XY_VALID)) {
             posEstimator.est.pos.x = posEstimator.gps.pos.x;
             posEstimator.est.pos.y = posEstimator.gps.pos.y;
+            estPosPredictionComp[X] = 0.0f;
+            estPosPredictionComp[Y] = 0.0f;
             posEstimator.est.vel.x = posEstimator.gps.vel.x;
             posEstimator.est.vel.y = posEstimator.gps.vel.y;
             ctx->newEPH = posEstimator.gps.eph;
@@ -721,12 +736,14 @@ static bool estimationCalculateCorrection_XY_GPS(estimationContext_t * ctx)
             ctx->estVelCorr.x = gpsVelXResidual * w_xy_gps_v * dT;
             ctx->estVelCorr.y = gpsVelYResidual * w_xy_gps_v * dT;
 
-            // Accelerometer bias
-            ctx->accBiasCorr.x = dT * (gpsPosXResidual * sq(w_xy_gps_p) + gpsVelXResidual * sq(w_xy_gps_v));
-            ctx->accBiasCorr.y = dT * (gpsPosYResidual * sq(w_xy_gps_p) + gpsVelYResidual * sq(w_xy_gps_v));
-
             /* Adjust EPH */
             ctx->newEPH = updateEPE(posEstimator.est.eph, dT, MAX(posEstimator.gps.eph, gpsPosResidualMag), w_xy_gps_p);
+
+            // A residual that invalidates the estimate must not be learned as accel bias; the estimate is reset from GPS next
+            if (ctx->newEPH < positionEstimationConfig()->max_eph_epv) {
+                ctx->accBiasCorr.x = dT * (gpsPosXResidual * sq(w_xy_gps_p) + gpsVelXResidual * sq(w_xy_gps_v));
+                ctx->accBiasCorr.y = dT * (gpsPosYResidual * sq(w_xy_gps_p) + gpsVelYResidual * sq(w_xy_gps_v));
+            }
         }
 
         return true;
@@ -735,24 +752,11 @@ static bool estimationCalculateCorrection_XY_GPS(estimationContext_t * ctx)
     return false;
 }
 
-static void estimationCalculateGroundCourse(timeUs_t currentTimeUs)
-{
-    UNUSED(currentTimeUs);
-    if ((STATE(GPS_FIX)
-#ifdef USE_GPS_FIX_ESTIMATION
-            || STATE(GPS_ESTIMATED_FIX)
-#endif
-    ) && navIsHeadingUsable()) {
-        uint32_t groundCourse = wrap_36000(RADIANS_TO_CENTIDEGREES(atan2_approx(posEstimator.est.vel.y, posEstimator.est.vel.x)));
-        posEstimator.est.cog = CENTIDEGREES_TO_DECIDEGREES(groundCourse);
-    }
-}
-
 /**
  * Calculate next estimate using IMU and apply corrections from reference sensors (GPS, BARO etc)
  *  Function is called at main loop rate
  */
-static void updateEstimatedTopic(timeUs_t currentTimeUs)
+static RP2350_FAST_CODE void updateEstimatedTopic(timeUs_t currentTimeUs)
 {
     estimationContext_t ctx;
     static timeMs_t lastXYSensorUpdateMs = 0;
@@ -858,9 +862,6 @@ static void updateEstimatedTopic(timeUs_t currentTimeUs)
         }
     }
 
-    /* Update ground course */
-    estimationCalculateGroundCourse(currentTimeUs);
-
     /* Update uncertainty */
     posEstimator.est.eph = constrainf(ctx.newEPH, 0.0f, 2.0f * max_eph_epv);
     posEstimator.est.epv = constrainf(ctx.newEPV, 0.0f, 2.0f * max_eph_epv);
@@ -879,20 +880,18 @@ static void publishEstimatedTopic(timeUs_t currentTimeUs)
 
     /* Position and velocity are published with INAV_POSITION_PUBLISH_RATE_HZ */
     if (updateTimer(&posPublishTimer, HZ2US(INAV_POSITION_PUBLISH_RATE_HZ), currentTimeUs)) {
-        /* Publish heading update */
-        /* IMU operates in decidegrees while INAV operates in deg*100
-        * Use course over ground when GPS heading valid */
-        int16_t cogValue = isGPSHeadingValid() ? posEstimator.est.cog : attitude.values.yaw;
-        updateActualHeading(navIsHeadingUsable(), DECIDEGREES_TO_CENTIDEGREES(attitude.values.yaw), DECIDEGREES_TO_CENTIDEGREES(cogValue));
-
         /* Publish position update */
+        bool isCogValid = false;
         if (posEstimator.est.eph < positionEstimationConfig()->max_eph_epv) {
-            static pt1Filter_t estVelFilterState_X;
-            static pt1Filter_t estVelFilterState_Y;
-            float filteredVelX = pt1FilterApply4(&estVelFilterState_X, posEstimator.est.vel.x, INAV_EST_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
-            float filteredVelY = pt1FilterApply4(&estVelFilterState_Y, posEstimator.est.vel.y, INAV_EST_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
+            float filteredVelX = pt1FilterApply3(&estVelFilterState_X, posEstimator.est.vel.x, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
+            float filteredVelY = pt1FilterApply3(&estVelFilterState_Y, posEstimator.est.vel.y, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
 
-            // FIXME!!!!!
+            // /* Update ground course from x, y velocities */
+            if (isGPSHeadingValid()) {
+                posEstimator.est.cog = CENTIDEGREES_TO_DECIDEGREES(wrap_36000(RADIANS_TO_CENTIDEGREES(atan2_approx(filteredVelY, filteredVelX))));
+                isCogValid = true;
+            }
+
             updateActualHorizontalPositionAndVelocity(true, true, posEstimator.est.pos.x, posEstimator.est.pos.y, filteredVelX, filteredVelY);
         }
         else {
@@ -901,8 +900,7 @@ static void publishEstimatedTopic(timeUs_t currentTimeUs)
 
         /* Publish altitude update and set altitude validity */
         if (posEstimator.est.epv < positionEstimationConfig()->max_eph_epv) {
-            static pt1Filter_t estVelFilterState_Z;
-            float filteredVelZ = pt1FilterApply4(&estVelFilterState_Z, posEstimator.est.vel.z, INAV_EST_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
+            float filteredVelZ = pt1FilterApply3(&estVelFilterState_Z, posEstimator.est.vel.z, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
 
             const float gpsCfEstimatedAltitudeError = STATE(GPS_FIX) ? posEstimator.gps.pos.z - posEstimator.est.pos.z : 0;
             navigationEstimateStatus_e aglStatus = (posEstimator.est.aglQual == SURFACE_QUAL_LOW) ? EST_USABLE : EST_TRUSTED;
@@ -912,22 +910,28 @@ static void publishEstimatedTopic(timeUs_t currentTimeUs)
             updateActualAltitudeAndClimbRate(false, posEstimator.est.pos.z, 0, posEstimator.est.aglAlt, 0, EST_NONE, 0);
         }
 
+        /* Publish heading update */
+        /* IMU operates in decidegrees while INAV operates in deg*100
+         * Use course over ground when GPS heading valid */
+        int16_t cogValue = isCogValid ? posEstimator.est.cog : attitude.values.yaw;
+        updateActualHeading(navIsHeadingUsable(), DECIDEGREES_TO_CENTIDEGREES(attitude.values.yaw), DECIDEGREES_TO_CENTIDEGREES(cogValue));
+
         //Update Blackbox states
         navEPH = posEstimator.est.eph;
         navEPV = posEstimator.est.epv;
 
-        DEBUG_SET(DEBUG_POS_EST, 0, (int32_t) posEstimator.est.pos.x*1000.0F);                // Position estimate X
-        DEBUG_SET(DEBUG_POS_EST, 1, (int32_t) posEstimator.est.pos.y*1000.0F);                // Position estimate Y
+        DEBUG_SET(DEBUG_POS_EST, 0, (int32_t) posEstimator.est.pos.x);                        // Position estimate X
+        DEBUG_SET(DEBUG_POS_EST, 1, (int32_t) posEstimator.est.pos.y);                        // Position estimate Y
         if (IS_RC_MODE_ACTIVE(BOXSURFACE) && posEstimator.est.aglQual!=SURFACE_QUAL_LOW){
             // SURFACE (following) MODE
-            DEBUG_SET(DEBUG_POS_EST, 2, (int32_t) posControl.actualState.agl.pos.z*1000.0F);  // Position estimate Z
-            DEBUG_SET(DEBUG_POS_EST, 5, (int32_t) posControl.actualState.agl.vel.z*1000.0F);  // Speed estimate VZ
+            DEBUG_SET(DEBUG_POS_EST, 2, (int32_t) posControl.actualState.agl.pos.z);          // Position estimate Z
+            DEBUG_SET(DEBUG_POS_EST, 5, (int32_t) posControl.actualState.agl.vel.z);          // Speed estimate VZ
         } else {
-            DEBUG_SET(DEBUG_POS_EST, 2, (int32_t) posEstimator.est.pos.z*1000.0F);            // Position estimate Z
-            DEBUG_SET(DEBUG_POS_EST, 5, (int32_t) posEstimator.est.vel.z*1000.0F);            // Speed estimate VZ
+            DEBUG_SET(DEBUG_POS_EST, 2, (int32_t) posEstimator.est.pos.z);                    // Position estimate Z
+            DEBUG_SET(DEBUG_POS_EST, 5, (int32_t) posEstimator.est.vel.z);                    // Speed estimate VZ
         }
-        DEBUG_SET(DEBUG_POS_EST, 3, (int32_t) posEstimator.est.vel.x*1000.0F);                // Speed estimate VX
-        DEBUG_SET(DEBUG_POS_EST, 4, (int32_t) posEstimator.est.vel.y*1000.0F);                // Speed estimate VY
+        DEBUG_SET(DEBUG_POS_EST, 3, (int32_t) posEstimator.est.vel.x);                        // Speed estimate VX
+        DEBUG_SET(DEBUG_POS_EST, 4, (int32_t) posEstimator.est.vel.y);                        // Speed estimate VY
         DEBUG_SET(DEBUG_POS_EST, 6, (int32_t) attitude.values.yaw);                           // Yaw estimate (4 bytes still available here)
         DEBUG_SET(DEBUG_POS_EST, 7, (int32_t) (posEstimator.flags & 0b1111111)<<20 |          // navPositionEstimationFlags fit into 8bits
                                               (MIN(navEPH, 1000) & 0x3FF)<<10 |
@@ -973,15 +977,20 @@ void initializePositionEstimator(void)
         posEstimator.est.vel.v[axis] = 0;
     }
 
-    pt1FilterInit(&posEstimator.baro.avgFilter, INAV_BARO_AVERAGE_HZ, 0.0f);
-    pt1FilterInit(&posEstimator.surface.avgFilter, INAV_SURFACE_AVERAGE_HZ, 0.0f);
+    // Filters
+    pt1FilterSetCutoff(&posEstimator.baro.avgFilter, INAV_BARO_AVERAGE_HZ);
+    pt1FilterSetCutoff(&posEstimator.surface.avgFilter, INAV_SURFACE_AVERAGE_HZ);
+
+    pt1FilterSetCutoff(&estVelFilterState_X, INAV_EST_VEL_F_CUT_HZ);
+    pt1FilterSetCutoff(&estVelFilterState_Y, INAV_EST_VEL_F_CUT_HZ);
+    pt1FilterSetCutoff(&estVelFilterState_Z, INAV_EST_VEL_F_CUT_HZ);
 }
 
 /**
  * Update estimator
  *  Update rate: loop rate (>100Hz)
  */
-void updatePositionEstimator(void)
+RP2350_FAST_CODE void updatePositionEstimator(void)
 {
     static bool isInitialized = false;
 
